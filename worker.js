@@ -164,7 +164,11 @@ async function vadProb(ch, chunk) {
 function concat(chunks, len) {
   const out = new Float32Array(len);
   let o = 0;
-  for (const c of chunks) { out.set(c, o); o += c.length; }
+  for (const c of chunks) {
+    if (o >= len) break;
+    const part = o + c.length > len ? c.subarray(0, len - o) : c;
+    out.set(part, o); o += part.length;
+  }
   return out;
 }
 
@@ -341,7 +345,8 @@ self.onmessage = async ({ data }) => {
       feeds[ch] = (feeds[ch] || Promise.resolve()).then(async () => {
         for (let i = 0; i < s.length; i += 4096) await feed(ch, s.slice(i, i + 4096));
         await feed(ch, new Float32Array(SAMPLE_RATE)); // trailing silence closes the utterance
-      });
+        if (channels[ch].active) finish(channels[ch], true);
+      }).catch((e) => post("error", { message: String(e?.message || e) }));
     }
   } catch (e) {
     post("error", { message: String(e?.message || e) });
