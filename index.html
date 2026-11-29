@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>TORNADA T-800</title>
+<meta name="description" content="Голосовой переводчик для CS2: русский/українська ⇄ English. Работает прямо в браузере.">
+<meta name="theme-color" content="#0a0d12">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="T-800">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Russo+One&family=Rubik:wght@400;500;700&family=JetBrains+Mono:wght@400;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="scan" aria-hidden="true"></div>
+
+<header class="top">
+  <div class="brand">
+    <svg class="mark" viewBox="0 0 64 64" aria-hidden="true">
+      <defs><clipPath id="markClip"><circle cx="32" cy="32" r="19"/></clipPath></defs>
+      <g class="reticle"><circle cx="32" cy="32" r="27" fill="none" stroke-width="1.4" stroke-dasharray="10 4.1"/>
+        <path d="M32 1.5v7M32 55.5v7M1.5 32h7M55.5 32h7" stroke-width="2" stroke-linecap="round"/></g>
+      <g clip-path="url(#markClip)"><rect width="64" height="32" fill="var(--blue-deep)"/><rect y="32" width="64" height="32" fill="var(--yellow)"/></g>
+      <g class="funnel" fill="none" stroke="var(--bg)" stroke-width="3.2" stroke-linecap="round">
+        <path d="M17.5 21.5Q32 26.5 46.5 21.5"/><path d="M21 28.5Q33.5 32.5 44 28"/><path d="M23.5 35.5Q32 38.5 40 34.5"/><path d="M27 42Q32.5 44 36.5 41"/><path d="M30 48Q32.5 48.5 33.5 47"/>
+      </g>
+      <circle class="eye" cx="32" cy="17" r="2.8"/>
+    </svg>
+    <div>
+      <h1>TORNADA <span>T-800</span></h1>
+      <p class="sub">Team Tornadas · CS2 перекладач / translator</p>
+    </div>
+  </div>
+  <div class="hud" id="hud">
+    <span id="hudDevice">OFFLINE</span>
+    <span id="hudModel">—</span>
+    <button class="icon" id="btnSettings" aria-label="Настройки / Settings" title="Настройки / Settings">⚙</button>
+  </div>
+</header>
+
+<main class="grid">
+  <!-- LEFT: live control + conversation -->
+  <section class="live">
+    <div class="boot" id="boot">
+      <div class="boot-lines" id="bootLines">
+        <p>&gt; CYBERDYNE … <b>нет</b>. TORNADA NET.</p>
+        <p>&gt; Мисія: говорити з командою без бар'єру.</p>
+        <p>&gt; Все работает на твоём устройстве. Голос никуда не отправляется.</p>
+      </div>
+      <button class="cta" id="btnStart">
+        <span class="cta-big">АКТИВИРОВАТЬ</span>
+        <span class="cta-small" id="startSize">Activate · first start downloads ≈ 300 MB, then it's cached</span>
+      </button>
+      <div class="bars" id="bars" hidden></div>
+    </div>
+
+    <div class="controls" id="controls" hidden>
+      <button class="chan" id="btnMic" data-on="false">
+        <span class="chan-eye"></span>
+        <span class="chan-text">
+          <b id="micLabel">Я ГОВОРЮ</b>
+          <small id="micSub">микрофон · RU → EN</small>
+        </span>
+        <span class="meter"><i id="micMeter"></i></span>
+      </button>
+      <div class="mode" role="group" aria-label="Режим микрофона / Mic mode">
+        <button id="modeNative" class="on">Я говорю<small>RU→EN</small></button>
+        <button id="modeEn">Слушаю<small>EN→RU</small></button>
+      </div>
+      <button class="chan game" id="btnGame" data-on="false" hidden>
+        <span class="chan-eye"></span>
+        <span class="chan-text">
+          <b>КОМАНДА</b>
+          <small>звук игры · EN → RU</small>
+        </span>
+        <span class="meter"><i id="gameMeter"></i></span>
+      </button>
+    </div>
+
+    <div class="now" id="now" aria-live="polite">
+      <span class="now-tag" id="nowTag">ГОТОВ</span>
+      <span class="now-text" id="nowText">Нажми «Активировать», потом говори. Перевод появится здесь.</span>
+    </div>
+
+    <div class="feed-head">
+      <div class="tabs" role="tablist">
+        <button role="tab" class="on" data-tab="all" id="tabAll">Всё <small>All</small></button>
+        <button role="tab" data-tab="q" id="tabQ">Вопросы <small>Questions</small> <em id="qCount">0</em></button>
+      </div>
+      <div class="feed-actions">
+        <button class="ghost" id="btnRecap">Итог <small>Recap</small></button>
+        <button class="ghost" id="btnCopyAll">Копировать <small>Copy</small></button>
+        <button class="ghost danger" id="btnClear">Очистить <small>Clear</small></button>
+      </div>
+    </div>
+    <div class="recap" id="recap" hidden></div>
+    <ol class="feed" id="feed"></ol>
+  </section>
+
+  <!-- RIGHT: type + quick phrases -->
+  <aside class="side">
+    <form class="type" id="typeForm">
+      <label for="typeIn">Написать <small>Type · RU/UA или EN, язык определю сам</small></label>
+      <textarea id="typeIn" rows="3" placeholder="Например: нужна помощь на B"></textarea>
+      <div class="type-row">
+        <button type="submit" class="primary" id="btnTranslate">Перевести <small>Translate</small></button>
+        <span class="hint" id="typeHint">Enter — перевод · Shift+Enter — новая строка</span>
+      </div>
+      <div class="type-out" id="typeOut" hidden></div>
+    </form>
+
+    <section class="phrases">
+      <h2>Быстрые фразы <small>Quick callouts · tap = copy + speak</small></h2>
+      <div class="chips" id="chips"></div>
+      <h2>Что говорит команда <small>What teammates mean</small></h2>
+      <dl class="gloss" id="gloss"></dl>
+    </section>
+
+    <section class="help">
+      <h2>Как пользоваться <small>How to use</small></h2>
+      <ol>
+        <li><b>ПК:</b> открой в Chrome или Edge на втором мониторе. «Я говорю» слушает твой микрофон, «Команда» — звук игры (выбери «Весь экран» и включи «Поделиться системным звуком»).</li>
+        <li><b>iPhone:</b> Safari → «Поделиться» → «На экран Домой». Положи телефон рядом: «Я говорю» — ты говоришь, «Слушаю» — телефон слышит команду из колонок.</li>
+        <li>Английский перевод копируется одним нажатием — вставь в чат CS2.</li>
+        <li>Всё считается на устройстве. Интернет нужен только для первой загрузки.</li>
+      </ol>
+    </section>
+  </aside>
+</main>
+
+<dialog id="settings">
+  <form method="dialog" class="settings">
+    <h2>Настройки <small>Settings</small></h2>
+    <fieldset>
+      <legend>Мой язык <small>My language</small></legend>
+      <label><input type="radio" name="lang" value="ru" checked> Русский</label>
+      <label><input type="radio" name="lang" value="uk"> Українська</label>
+    </fieldset>
+    <fieldset>
+      <legend>Распознавание речи <small>Speech model</small></legend>
+      <label><input type="radio" name="size" value="base" checked> Быстрый · Whisper base · ≈ 77 MB</label>
+      <label><input type="radio" name="size" value="small"> Точный · Whisper small · ≈ 250 MB <small>(ПК)</small></label>
+    </fieldset>
+    <fieldset>
+      <legend>Озвучка <small>Voice</small></legend>
+      <label><input type="checkbox" id="optSpeak"> Читать английский перевод вслух <small>Speak my EN translation</small></label>
+      <label><input type="checkbox" id="optSpeakIn"> Читать перевод команды вслух <small>Speak team translation</small></label>
+    </fieldset>
+    <fieldset>
+      <legend>Экран <small>Display</small></legend>
+      <label><input type="checkbox" id="optBig"> Крупный текст <small>Large text</small></label>
+      <label><input type="checkbox" id="optWasm"> Без видеокарты (WASM) <small>if WebGPU crashes</small></label>
+    </fieldset>
+    <p class="fine" id="diag"></p>
+    <menu><button value="ok" class="primary">Готово <small>Done</small></button></menu>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
