@@ -1,5 +1,7 @@
 // TORNADA T-800 — UI, audio capture and history.
+import { MAPS } from "./callouts.js";
 const $ = (s) => document.querySelector(s);
+const APP_VERSION = "2.0";
 
 // ---------- settings + history (per device) ----------
 const store = {
@@ -7,7 +9,11 @@ const store = {
   set(k, v) { try { localStorage.setItem("t800:" + k, JSON.stringify(v)); } catch {} },
 };
 const cfg = Object.assign(
-  { lang: "ru", size: "base", speakOut: false, speakIn: false, big: false, wasm: false, micMode: "native" },
+  {
+    lang: "ru", size: "base", speakOut: false, speakIn: false, big: false, wasm: false, micMode: "native",
+    mt: "fast", hints: true, noise: true, log: true, map: "Mirage",
+    voiceOut: false, voice: "am_michael", sink: "", voiceMe: false, micId: "", name: "", linkCode: "",
+  },
   store.get("cfg", {}),
 );
 // rows saved mid-translation would show "переводится…" forever after a reload
@@ -26,6 +32,60 @@ const canGameAudio = hasDisplayMedia && isChromium;
 const uid = () => globalThis.crypto?.randomUUID?.() ?? Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
 const LANG_TAG = { ru: "RU", uk: "UA", en: "EN" };
 const VOICE_LANG = { ru: "ru-RU", uk: "uk-UA", en: "en-US" };
+
+// ---------- test log ----------
+// Everything that matters for judging a real match: load times, each line with its timings, drops, errors.
+// Stays on this device until someone taps "Save log".
+const LOG_MAX = 3000;
+let tlog = store.get("log", []);
+if (!Array.isArray(tlog)) tlog = [];
+let logSaveT;
+function logEv(kind, data = {}) {
+  if (cfg.log === false) return;
+  tlog.push({ t: Date.now(), kind, ...data });
+  if (tlog.length > LOG_MAX) tlog = tlog.slice(-LOG_MAX);
+  clearTimeout(logSaveT); logSaveT = setTimeout(() => store.set("log", tlog), 1500);
+  const c = document.getElementById("logCount"); if (c) c.textContent = tlog.length;
+}
+const median = (a) => { a = a.filter(Number.isFinite).sort((x, y) => x - y); return a.length ? a[Math.floor(a.length / 2)] : null; };
+const p90 = (a) => { a = a.filter(Number.isFinite).sort((x, y) => x - y); return a.length ? a[Math.min(a.length - 1, Math.floor(a.length * 0.9))] : null; };
+function logReport() {
+  const res = tlog.filter((e) => e.kind === "result");
+  const by = (ch) => res.filter((e) => e.channel === ch);
+  const stats = (list) => ({
+    lines: list.length,
+    median_total_ms: median(list.map((e) => e.total)), p90_total_ms: p90(list.map((e) => e.total)),
+    median_asr_ms: median(list.map((e) => e.ms?.asr)), median_mt_ms: median(list.map((e) => e.ms?.mt)),
+    median_audio_ms: median(list.map((e) => e.ms?.audio)),
+  });
+  const count = (k) => tlog.filter((e) => e.kind === k).length;
+  return {
+    app: "TORNADA T-800", version: APP_VERSION, exported: new Date().toISOString(),
+    env: { ua: navigator.userAgent, device, webgpu: "gpu" in navigator, ios: isIOS, gameAudio: canGameAudio, overlay: "documentPictureInPicture" in window },
+    cfg: { ...cfg, linkCode: cfg.linkCode ? "set" : "" },
+    summary: {
+      mic: stats(by("mic")), game: stats(by("game")),
+      ai_translations: res.filter((e) => e.by === "ai").length,
+      dropped: count("drop"), errors: count("error"), marked_bad: tlog.filter((e) => e.kind === "bad" && e.on).length,
+      tts: count("tts"), link_in: count("link-in"),
+      load_ms: Object.fromEntries(tlog.filter((e) => e.kind === "load").map((e) => [e.what, e.ms])),
+    },
+    events: tlog,
+  };
+}
+async function saveLog() {
+  const name = `t800-log-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.json`;
+  const blob = new Blob([JSON.stringify(logReport(), null, 1)], { type: "application/json" });
+  // iPhone: the share sheet (AirDrop, Messages, Files); PC: a normal download
+  if (isMobile && navigator.canShare) {
+    const file = new File([blob], name, { type: "application/json" });
+    if (navigator.canShare({ files: [file] })) { try { await navigator.share({ files: [file], title: name }); return; } catch (e) { if (e.name === "AbortError") return; } }
+  }
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
 
 // ---------- quick callouts ----------
 const CALLOUTS = [
@@ -111,12 +171,17 @@ const isQuestion = (s) => /[?？]\s*$/.test(s) ||
 const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
+function whoOf(r) {
+  if (r.channel === "link") return (r.from || "ДРУГ").toUpperCase();
+  if (r.src === "en") return r.channel === "type" ? "ТЕКСТ" : "КОМАНДА";
+  return r.channel === "type" ? "Я · ТЕКСТ" : r.channel === "phrase" ? "Я · ФРАЗА" : "Я";
+}
 function rowEl(r) {
   const li = document.createElement("li");
   const them = r.src === "en";
-  li.className = "row" + (them ? " them" : "") + (r.q ? " q" : "") + (r.pending ? " pending" : "") + (r.example ? " example" : "");
+  const who = whoOf(r);
+  li.className = "row" + (them ? " them" : "") + (r.q ? " q" : "") + (r.pending ? " pending" : "") + (r.example ? " example" : "") + (r.bad ? " bad" : "");
   li.dataset.id = r.id;
-  const who = them ? (r.channel === "type" ? "ТЕКСТ" : "КОМАНДА") : (r.channel === "type" ? "Я · ТЕКСТ" : r.channel === "phrase" ? "Я · ФРАЗА" : "Я");
   li.innerHTML = `
     <div class="row-meta"><span class="who">${who}</span><span>${LANG_TAG[r.src]}→${LANG_TAG[r.dst] || "…"}</span><span>${hhmm(r.t)}</span>
       ${r.q ? '<span class="qtag">? ВОПРОС</span>' : ""}${r.example ? '<span class="ex">пример · example</span>' : ""}</div>
@@ -125,6 +190,7 @@ function rowEl(r) {
     <div class="row-btns">
       <button data-act="copy" title="Копировать перевод · Copy" aria-label="Копировать">⧉</button>
       <button data-act="speak" title="Прочитать вслух · Speak" aria-label="Прочитать вслух">🔊</button>
+      ${r.example ? "" : `<button data-act="bad" class="${r.bad ? "on" : ""}" title="Плохой перевод · Bad translation (goes in the test log)" aria-label="Плохой перевод">👎</button>`}
     </div>`;
   return li;
 }
@@ -132,6 +198,7 @@ function render() {
   const feed = $("#feed");
   feed.replaceChildren(...[...rows].reverse().map(rowEl));
   $("#qCount").textContent = rows.filter((r) => r.q && !r.example).length;
+  renderOverlay();
 }
 function upsert(r) {
   // the example rows go away the first time a real one arrives
@@ -144,14 +211,17 @@ function upsert(r) {
   if (old) old.replaceWith(el); else { el.classList.add("fresh"); $("#feed").prepend(el); }
   $("#qCount").textContent = rows.filter((x) => x.q && !x.example).length;
   if (!full.pending) saveRows();
+  renderOverlay();
 }
 function dropRow(id) {
   rows = rows.filter((r) => r.id !== id);
   document.querySelector(`.row[data-id="${id}"]`)?.remove();
+  renderOverlay();
 }
 
 function setNow(tag, text, busy = false) {
   $("#nowTag").textContent = tag; $("#nowText").textContent = text; $("#now").classList.toggle("busy", busy);
+  renderOverlay();
 }
 
 // ---------- worker ----------
@@ -175,12 +245,14 @@ worker.onmessage = ({ data: m }) => {
   switch (m.type) {
     case "device":
       device = m.device;
+      logEv("device", { device: m.device, fallback: m.fallback });
       $("#hudDevice").textContent = m.device === "webgpu" ? "WEBGPU" : "WASM";
       $("#hudDevice").classList.add("ok");
       break;
     case "progress": bar(m.label, m.loaded, m.total); break;
     case "status": setNow("ЗАГРУЗКА", { VAD: "Детектор голоса…", ASR: "Распознавание речи…", MT: "Переводчик…" }[m.text] || m.text, true); break;
     case "ready":
+      if (!booted) logEv("ready", { ms: Math.round(performance.now() - bootT0) });
       ready = true; booted = true;
       $("#hudModel").textContent = `WHISPER ${cfg.size.toUpperCase()} · ${LANG_TAG[cfg.lang]}⇄EN`;
       $("#hudModel").classList.add("ok");
@@ -192,6 +264,8 @@ worker.onmessage = ({ data: m }) => {
       const btn = m.channel === "mic" ? $("#btnMic") : $("#btnGame");
       btn.classList.toggle("talking", m.on);
       if (m.on) setNow(m.channel === "mic" ? "СЛЫШУ" : "КОМАНДА", "…", true);
+      else speechEnd[m.channel] = performance.now();
+      renderOverlay();
       break;
     }
     case "level": {
@@ -216,27 +290,45 @@ worker.onmessage = ({ data: m }) => {
       upsert({ id: m.id, channel: m.channel, src: m.src, dst: m.dst, text: m.text, translation: m.translation, pending: false, q, ms: m.ms });
       setNow(m.src === "en" ? "КОМАНДА" : "EN", m.translation);
       window.__t800?.results.push(m);
-      if (m.src !== "en" && cfg.speakOut) speak(m.translation, "en");
+      const total = speechEnd[m.channel] ? Math.round(performance.now() - speechEnd[m.channel]) : null;
+      logEv("result", { id: m.id, channel: m.channel, src: m.src, dst: m.dst, text: m.text, translation: m.translation, by: m.by, ms: m.ms, total });
+      if (m.src !== "en") mine(rows.find((r) => r.id === m.id));
       if (m.src === "en" && cfg.speakIn) speak(m.translation, cfg.lang);
       break;
     }
-    case "drop": dropRow(m.id); break;
+    case "drop": dropRow(m.id); logEv("drop", { channel: m.channel }); break;
     case "textresult": {
       const q = isQuestion(m.text);
-      upsert({ id: m.id, channel: m.channel || "type", src: m.src, dst: m.dst, text: m.text, translation: m.translation, pending: false, q, t: Date.now() });
+      upsert({ id: m.id, channel: m.channel || "type", from: m.from, src: m.src, dst: m.dst, text: m.text, translation: m.translation, pending: false, q, t: Date.now() });
       if (m.id === lastTypeId) showTypeOut(m.translation, m.dst);
       window.__t800?.results.push(m);
+      logEv("text", { channel: m.channel || "type", src: m.src, text: m.text, translation: m.translation, by: m.by, ms: m.ms });
+      if (m.channel !== "link") { if (m.src !== "en") mine(rows.find((r) => r.id === m.id)); else linkSendRow(rows.find((r) => r.id === m.id)); }
       break;
     }
+    case "log": logEv(m.kind, { message: m.message, what: m.what, ms: m.ms }); break;
+    case "aiready": logEv("ai-ready", { ms: m.ms }); toast("ИИ-переводчик готов · AI translator ready"); break;
+    case "aifail": logEv("ai-fail", { message: m.message }); toast("ИИ-переводчик не загрузился, работает быстрый · AI translator failed, using the fast one", true); break;
     case "recap": showRecap(m); break;
     case "mtready": break;
     case "error":
       console.error("[t800]", m.message);
+      logEv("error", { message: m.message });
       toast("Ошибка: " + m.message.slice(0, 140), true);
       if (!booted) { $("#btnStart").disabled = false; pendingMic = false; setNow("ОШИБКА", m.message); }
       break;
   }
 };
+
+const speechEnd = {};
+let bootT0 = 0;
+// A line Baty said or typed in his own language: voice it in English, send it to the linked friend.
+function mine(r) {
+  if (!r || !r.translation) return;
+  if (cfg.voiceOut) sayOut(r.translation, r.channel);
+  else if (cfg.speakOut) speak(r.translation, "en");
+  linkSendRow(r);
+}
 
 const srcFor = (channel) => (channel === "game" ? "en" : cfg.micMode === "en" ? "en" : cfg.lang);
 
@@ -251,7 +343,10 @@ function resumeCtx() { if (ctx && ctx.state !== "running" && ctx.state !== "clos
 function audioCtx() {
   if (!ctx) {
     const AC = window.AudioContext || window.webkitAudioContext;
-    const c = AC && new AC({ latencyHint: "interactive" });
+    // Desktop: 48 kHz so the RNNoise filter can run. Phones: whatever the hardware wants (iOS is picky).
+    let c = null;
+    try { c = AC && new AC(isMobile ? { latencyHint: "interactive" } : { latencyHint: "interactive", sampleRate: 48000 }); }
+    catch { c = AC && new AC({ latencyHint: "interactive" }); }
     if (!c?.audioWorklet) {
       c?.close?.().catch(() => {});
       return Promise.reject(Object.assign(new Error("AudioWorklet unavailable"), { name: window.isSecureContext ? "NotSupportedError" : "SecureContextRequired" }));
@@ -259,6 +354,7 @@ function audioCtx() {
     ctx = c;
     // iOS: "interrupted" after a call, Siri or backgrounding; any later tap resumes it.
     c.addEventListener("statechange", () => {
+      logEv("audio-state", { state: c.state });
       if (c.state !== "running" && c.state !== "closed" && listening() && document.visibilityState === "visible")
         toast("Звук на паузе — коснись экрана · Tap anywhere to resume", true);
     });
@@ -273,9 +369,36 @@ function audioCtx() {
 for (const ev of ["touchend", "click", "keydown"]) document.addEventListener(ev, resumeCtx, { capture: true, passive: true });
 
 const MUTE_MIC_ON_TTS = isMobile; // a phone's mic hears its own speaker
-function tap(c, stream, channel) {
+// RNNoise (from Jitsi/Discord-style noise suppression) as an AudioWorklet. Desktop only, loaded on first use.
+const NS = "https://cdn.jsdelivr.net/npm/@sapphi-red/web-noise-suppressor@0.3.5/dist/";
+let noiseP = null;
+function loadNoise(c) {
+  if (!noiseP) noiseP = (async () => {
+    const lib = await import(NS + "index.min.js");
+    const wasm = await lib.loadRnnoise({ url: NS + "rnnoise.wasm", simdUrl: NS + "rnnoise_simd.wasm" });
+    await c.audioWorklet.addModule(NS + "rnnoise/workletProcessor.js");
+    return { lib, wasm };
+  })().catch((e) => { logEv("noise-fail", { message: String(e?.message || e) }); noiseP = null; return null; });
+  return noiseP;
+}
+
+function tap(c, stream, channel, noise = null) {
   const src = c.createMediaStreamSource(stream);
   const node = new AudioWorkletNode(c, "capture-16k");
+  const extra = [];
+  let head = src;
+  if (channel === "game") {
+    // Team voice lives in roughly 150 Hz to 4 kHz; cut the bass of explosions and the hiss of footsteps.
+    const hp = c.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 150;
+    const lp = c.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 4200;
+    head.connect(hp); hp.connect(lp); head = lp; extra.push(hp, lp);
+    if (noise && c.sampleRate === 48000) {
+      try {
+        const rn = new noise.lib.RnnoiseWorkletNode(c, { maxChannels: 1, wasmBinary: noise.wasm });
+        head.connect(rn); head = rn; extra.push(rn);
+      } catch (e) { logEv("noise-fail", { message: String(e?.message || e) }); }
+    }
+  }
   node.port.onmessage = ({ data }) => {
     // don't translate our own TTS coming back through system audio / the phone speaker
     if (speaking && (channel === "game" || MUTE_MIC_ON_TTS)) return;
@@ -283,10 +406,15 @@ function tap(c, stream, channel) {
   };
   // Keep the graph pulling on Safari without making any sound.
   const mute = c.createGain(); mute.gain.value = 0;
-  src.connect(node); node.connect(mute); mute.connect(c.destination);
-  return { src, node, mute };
+  head.connect(node); node.connect(mute); mute.connect(c.destination);
+  return { src, node, mute, extra };
 }
-function untap(n) { try { n?.src.disconnect(); n?.node.disconnect(); n?.mute.disconnect(); if (n) n.node.port.onmessage = null; } catch {} }
+function untap(n) {
+  try {
+    n?.src.disconnect(); n?.node.disconnect(); n?.mute.disconnect(); if (n) n.node.port.onmessage = null;
+    for (const x of n?.extra || []) { x.disconnect(); x.destroy?.(); }
+  } catch {}
+}
 
 function micError(e) {
   switch (e?.name) {
@@ -307,7 +435,16 @@ async function toggleMic(force) {
     ctxP.catch(() => {});
     try {
       if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error("no getUserMedia"), { name: "SecureContextRequired" });
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+      const want = (id) => ({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1, ...(id ? { deviceId: { exact: id } } : {}) } });
+      let stream;
+      try { stream = await navigator.mediaDevices.getUserMedia(want(cfg.micId)); }
+      catch (e) { if (!cfg.micId || (e.name !== "OverconstrainedError" && e.name !== "NotFoundError")) throw e; stream = await navigator.mediaDevices.getUserMedia(want("")); }
+      // If Windows' default mic is the VB-Cable (set up for the game), we would only hear our own English voice.
+      if (!cfg.micId && VIRTUAL.test(stream.getAudioTracks()[0]?.label || "")) {
+        const real = (await navigator.mediaDevices.enumerateDevices()).find((d) => d.kind === "audioinput" && d.deviceId !== "default" && d.deviceId !== "communications" && !VIRTUAL.test(d.label));
+        if (real) { stream.getTracks().forEach((t) => t.stop()); stream = await navigator.mediaDevices.getUserMedia(want(real.deviceId)); }
+      }
+      logEv("mic-on", { label: stream.getAudioTracks()[0]?.label, rate: ctx?.sampleRate });
       micStream = stream;
       micNode = tap(await ctxP, stream, "mic");
       // iOS can take the mic away (phone call, another app); reflect it instead of showing "on" while deaf
@@ -360,7 +497,10 @@ async function toggleGame() {
       const track = stream.getAudioTracks()[0];
       gameStream = stream;
       track.addEventListener("ended", () => { if (gameStream === stream && isOn("#btnGame")) toggleGame(); });
-      gameNode = tap(await ctxP, stream, "game");
+      const c = await ctxP;
+      const noise = cfg.noise ? await loadNoise(c) : null;
+      gameNode = tap(c, stream, "game", noise);
+      logEv("game-on", { surface, noise: !!noise && c.sampleRate === 48000, rate: c.sampleRate });
       wake(true);
     } catch (e) {
       untap(gameNode); stream?.getTracks().forEach((t) => t.stop());
@@ -381,6 +521,7 @@ function listeningUI() {
   const any = listening();
   document.body.classList.toggle("listening", any);
   if (!any) wake(false);
+  renderOverlay();
 }
 let lock = null;
 async function wake(on) {
@@ -426,8 +567,17 @@ function detectSrc(text) {
 function translateText(text, channel = "type") {
   text = text.trim();
   if (!text) return;
-  if (!booted) { toast("Сначала нажми «Активировать» · Activate first", true); return; }
   const src = detectSrc(text);
+  if (!booted) {
+    // No models here (e.g. a friend's phone): the linked device translates it.
+    if (link?.ok) {
+      linkSend({ kind: "say", text, src });
+      upsert({ id: uid(), t: Date.now(), channel: "type", src, dst: src === "en" ? "ru" : "en", text, translation: "→ отправлено другу · sent", pending: false, q: isQuestion(text) });
+      $("#typeIn").value = "";
+      return;
+    }
+    toast("Сначала нажми «Активировать» · Activate first", true); return;
+  }
   const dst = src === "en" ? cfg.lang : "en";
   const id = uid();
   lastTypeId = id;
@@ -472,6 +622,10 @@ function applyCfg() {
   document.querySelectorAll('input[name=lang]').forEach((i) => (i.checked = i.value === cfg.lang));
   document.querySelectorAll('input[name=size]').forEach((i) => (i.checked = i.value === cfg.size));
   $("#optSpeak").checked = cfg.speakOut; $("#optSpeakIn").checked = cfg.speakIn; $("#optBig").checked = cfg.big; $("#optWasm").checked = cfg.wasm;
+  document.querySelectorAll('input[name=mt]').forEach((i) => (i.checked = i.value === cfg.mt));
+  $("#optHints").checked = cfg.hints; $("#optNoise").checked = cfg.noise; $("#optLog").checked = cfg.log;
+  $("#optVoiceOut").checked = cfg.voiceOut; $("#optVoiceMe").checked = cfg.voiceMe; $("#voiceName").value = cfg.voice;
+  if (pip) pip.document.body.classList.toggle("big", cfg.big);
   $("#startSize").textContent = `Activate · первый запуск скачает ≈ ${cfg.size === "small" ? 470 : 300} MB, потом всё из кэша`;
   micModeUI();
 }
@@ -483,7 +637,10 @@ $("#btnStart").addEventListener("click", () => {
   audioCtx().catch(() => {});
   unlockSpeech();
   pendingMic = !window.__t800?.noMic;
-  worker.postMessage({ type: "init", cfg: { lang: cfg.lang, size: cfg.size, channels: { mic: cfg.micMode, game: "en" } }, forceWasm: cfg.wasm });
+  bootT0 = performance.now();
+  logEv("boot", { version: APP_VERSION, ua: navigator.userAgent, cfg: { lang: cfg.lang, size: cfg.size, mt: cfg.mt, voiceOut: cfg.voiceOut } });
+  worker.postMessage({ type: "init", cfg: { lang: cfg.lang, size: cfg.size, mt: cfg.mt, hints: cfg.hints, channels: { mic: cfg.micMode, game: "en" } }, forceWasm: cfg.wasm });
+  if (cfg.voiceOut) ttsWorker();
 });
 $("#btnMic").addEventListener("click", () => toggleMic());
 $("#btnGame").addEventListener("click", toggleGame);
@@ -495,6 +652,11 @@ $("#feed").addEventListener("click", (e) => {
   const b = e.target.closest("button[data-act]"); if (!b) return;
   const r = rows.find((x) => x.id === b.closest(".row").dataset.id); if (!r) return;
   if (b.dataset.act === "copy") copy(r.translation || r.text);
+  else if (b.dataset.act === "bad") {
+    r.bad = !r.bad; saveRows(); upsert({ id: r.id });
+    logEv("bad", { on: r.bad, channel: r.channel, src: r.src, text: r.text, translation: r.translation });
+    if (r.bad) toast("Отмечено в тест-логе · Marked in the test log");
+  } else if (r.dst === "en" && cfg.voiceOut) sayOut(r.translation, "replay");
   else speak(r.translation, r.dst);
 });
 $("#typeOut").addEventListener("click", (e) => {
@@ -538,17 +700,35 @@ function renderChips() {
     b.type = "button"; b.className = "chip";
     b.innerHTML = `<b>${esc(c[cfg.lang])}</b><small>${esc(c.en)}</small>`;
     b.addEventListener("click", () => {
-      copy(c.en); speak(c.en, "en");
-      upsert({ id: uid(), t: Date.now(), channel: "phrase", src: cfg.lang, dst: "en", text: c[cfg.lang], translation: c.en, q: c.en.endsWith("?") });
+      copy(c.en);
+      const r = { id: uid(), t: Date.now(), channel: "phrase", src: cfg.lang, dst: "en", text: c[cfg.lang], translation: c.en, q: c.en.endsWith("?") };
+      upsert(r);
+      logEv("phrase", { text: c.en });
+      if (cfg.voiceOut) sayOut(c.en, "phrase"); else speak(c.en, "en");
+      linkSendRow(r);
     });
     return b;
   }));
   $("#gloss").innerHTML = GLOSS.map(([en, t]) => `<dt>${esc(en)}</dt><dd>${esc(t[cfg.lang])}</dd>`).join("");
+  renderMaps();
+}
+function renderMaps() {
+  if (!MAPS[cfg.map]) cfg.map = "Mirage";
+  $("#maps").replaceChildren(...Object.keys(MAPS).map((m) => {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = m; b.classList.toggle("on", m === cfg.map);
+    b.addEventListener("click", () => { cfg.map = m; saveCfg(); renderMaps(); });
+    return b;
+  }));
+  const i = cfg.lang === "uk" ? 2 : 1;
+  $("#mapGloss").innerHTML = MAPS[cfg.map].map((t) => `<dt>${esc(t[0])}</dt><dd>${esc(t[i])}</dd>`).join("");
 }
 
 // settings
 $("#btnSettings").addEventListener("click", () => {
-  $("#diag").textContent = `WebGPU: ${"gpu" in navigator ? "есть" : "нет"} · device: ${device} · ${isIOS ? "iOS" : navigator.platform || ""} · game audio: ${canGameAudio ? "да" : "нет"}`;
+  $("#diag").textContent = `v${APP_VERSION} · WebGPU: ${"gpu" in navigator ? "есть" : "нет"} · device: ${device} · ${isIOS ? "iOS" : navigator.platform || ""} · game audio: ${canGameAudio ? "да" : "нет"} · overlay: ${"documentPictureInPicture" in window ? "да" : "нет"}`;
+  $("#logCount").textContent = tlog.length;
+  fillDevices();
   const d = $("#settings");
   if (d.showModal) d.showModal(); else d.setAttribute("open", ""); // <dialog> needs iOS 15.4+
 });
@@ -560,8 +740,291 @@ $("#settings").addEventListener("change", (e) => {
   if (t.id === "optSpeakIn") { cfg.speakIn = t.checked; if (t.checked) unlockSpeech(); }
   if (t.id === "optBig") cfg.big = t.checked;
   if (t.id === "optWasm") { cfg.wasm = t.checked; toast("Перезагрузи страницу · Reload to apply"); }
+  if (t.name === "mt") {
+    cfg.mt = t.value;
+    if (cfg.mt === "ai" && device !== "webgpu" && booted) toast("ИИ-переводчику нужна видеокарта (WebGPU) · AI translator needs WebGPU", true);
+    else if (cfg.mt === "ai" && booted) toast("Загружаю ИИ-переводчик (≈ 760 MB)… · Loading AI translator");
+    worker.postMessage({ type: "config", cfg: { mt: cfg.mt } });
+  }
+  if (t.id === "optHints") { cfg.hints = t.checked; worker.postMessage({ type: "config", cfg: { hints: cfg.hints } }); }
+  if (t.id === "optNoise") { cfg.noise = t.checked; if (isOn("#btnGame")) toast("Перезапусти «Команду» · Restart Team audio to apply"); }
+  if (t.id === "optLog") cfg.log = t.checked;
+  if (t.id === "micDevice") { cfg.micId = t.value; if (isOn("#btnMic")) { saveCfg(); toggleMic(false).then(() => toggleMic(true)); } }
+  if (t.id === "optVoiceOut") {
+    cfg.voiceOut = t.checked;
+    if (t.checked) { ttsWorker(); sinkCtx(cfg.sink).catch(() => {}); if (!cfg.sink) toast("Выбери «CABLE Input» в поле «Куда» · Pick CABLE Input as the output", true); }
+  }
+  if (t.id === "voiceSink") { cfg.sink = t.value; sinkCtx(cfg.sink).catch((e) => toast("Не удалось выбрать выход · " + e.name, true)); }
+  if (t.id === "voiceName") cfg.voice = t.value;
+  if (t.id === "optVoiceMe") cfg.voiceMe = t.checked;
   saveCfg(); applyCfg();
   $("#hudModel").textContent = ready ? `WHISPER ${cfg.size.toUpperCase()} · ${LANG_TAG[cfg.lang]}⇄EN` : $("#hudModel").textContent;
+});
+
+// ---------- overlay: an always-on-top window over CS2 (Chrome/Edge, Document Picture-in-Picture) ----------
+// CS2 must run in "Fullscreen Windowed" (or windowed); exclusive fullscreen hides every other window.
+let pip = null;
+async function openOverlay() {
+  if (pip) { pip.close(); return; }
+  try {
+    pip = await window.documentPictureInPicture.requestWindow({ width: 460, height: 300 });
+  } catch (e) {
+    toast("Оверлей не открылся · Overlay failed: " + (e?.name || e), true);
+    return;
+  }
+  const d = pip.document;
+  for (const l of document.querySelectorAll('link[rel="stylesheet"], link[rel="preconnect"]')) d.head.append(l.cloneNode());
+  d.title = "T-800";
+  d.body.className = "pip" + (cfg.big ? " big" : "");
+  d.body.innerHTML = `<div class="pip-top"><button class="pip-mic" id="pMic"><i></i><span id="pMicT"></span></button><span class="pip-tag" id="pTag"></span></div>
+    <div class="pip-now" id="pNow"></div><ol class="pip-feed" id="pFeed"></ol>`;
+  d.getElementById("pMic").addEventListener("click", () => { if (booted) toggleMic(); else toast("Сначала нажми «Активировать» · Activate first", true); });
+  d.getElementById("pFeed").addEventListener("click", async (e) => {
+    const li = e.target.closest("li[data-id]"); if (!li) return;
+    const r = rows.find((x) => x.id === li.dataset.id);
+    if (!r?.translation) return;
+    try { await pip.navigator.clipboard.writeText(r.translation); li.animate([{ opacity: .4 }, { opacity: 1 }], 300); } catch {}
+  });
+  pip.addEventListener("pagehide", () => { pip = null; $("#btnOverlay").classList.remove("on"); logEv("overlay", { on: false }); });
+  $("#btnOverlay").classList.add("on");
+  logEv("overlay", { on: true });
+  renderOverlay();
+}
+function renderOverlay() {
+  if (!pip) return;
+  const d = pip.document;
+  const mic = d.getElementById("pMic"); if (!mic) return;
+  const on = isOn("#btnMic");
+  mic.classList.toggle("on", on);
+  mic.classList.toggle("talking", $("#btnMic").classList.contains("talking"));
+  d.getElementById("pMicT").textContent = on ? (cfg.micMode === "en" ? "СЛУШАЮ" : "Я ГОВОРЮ") : "МИКРОФОН ВЫКЛ";
+  d.getElementById("pTag").textContent = (isOn("#btnGame") ? "КОМАНДА ◉ " : "") + (link?.ok ? "🔗 " : "") + $("#nowTag").textContent;
+  d.getElementById("pNow").textContent = $("#now").classList.contains("busy") ? $("#nowText").textContent : "";
+  const last = rows.filter((r) => !r.example).slice(-4).reverse();
+  d.getElementById("pFeed").innerHTML = last.map((r) => `<li data-id="${esc(r.id)}" class="${r.src === "en" ? "them" : ""}${r.q ? " q" : ""}">
+    <div class="tr">${esc(r.translation || r.partial || "…")}</div><div class="orig"><span class="who">${esc(whoOf(r))}</span>${esc(r.text || "")}</div></li>`).join("");
+}
+
+// ---------- English voice into the game (Kokoro TTS → a chosen output, e.g. VB-Cable) ----------
+const VIRTUAL = /CABLE|VB-Audio|Voicemeeter|Virtual/i;
+let ttsW = null;
+function ttsWorker() {
+  if (ttsW) return ttsW;
+  ttsW = new Worker(new URL("./tts-worker.js", import.meta.url), { type: "module" });
+  ttsW.onmessage = async ({ data: m }) => {
+    if (m.type === "progress") { $("#voiceInfo").textContent = `Голос загружается · ${(m.loaded / 1e6).toFixed(0)}/${(m.total / 1e6).toFixed(0)} MB`; }
+    else if (m.type === "ready") { $("#voiceInfo").textContent = "Голос готов · Voice ready (" + m.device + ")"; logEv("tts-ready", { device: m.device }); }
+    else if (m.type === "error") { logEv("tts-error", { message: m.message }); toast("Голос: ошибка · Voice error: " + m.message.slice(0, 100), true); }
+    else if (m.type === "audio") {
+      try {
+        const dur = await playOn(cfg.sink, m.audio, m.rate);
+        // the game-audio capture would hear our own voice if it comes out of the speakers
+        if (cfg.voiceMe || !cfg.sink) { if (cfg.sink) await playOn("", m.audio, m.rate); speaking++; setTimeout(() => (speaking = Math.max(0, speaking - 1)), dur + 300); }
+        logEv("tts", { text: m.text, gen_ms: m.ms, dur_ms: Math.round(dur), sink: cfg.sink ? "chosen" : "default" });
+      } catch (e) { logEv("tts-error", { message: String(e?.message || e) }); toast("Не удалось воспроизвести голос · " + (e?.name || e), true); }
+    }
+  };
+  ttsW.postMessage({ type: "load", forceWasm: cfg.wasm });
+  return ttsW;
+}
+function sayOut(text, why) {
+  if (!text) return;
+  ttsWorker().postMessage({ type: "say", id: uid(), text, voice: cfg.voice, forceWasm: cfg.wasm });
+  logEv("tts-req", { why });
+}
+const outCtx = new Map(); // sinkId -> AudioContext
+const playEnd = new Map();
+async function sinkCtx(sinkId = "") {
+  let c = outCtx.get(sinkId);
+  if (!c) {
+    c = new AudioContext({ latencyHint: "interactive" });
+    if (sinkId) {
+      if (!c.setSinkId) { c.close(); throw Object.assign(new Error("setSinkId unsupported"), { name: "NotSupportedError" }); }
+      await c.setSinkId(sinkId);
+    }
+    outCtx.set(sinkId, c);
+  }
+  if (c.state !== "running") c.resume().catch(() => {});
+  return c;
+}
+// Queue on that output so lines never talk over each other. Returns ms until this clip ends.
+async function playOn(sinkId, audio, rate) {
+  const c = await sinkCtx(sinkId);
+  const buf = c.createBuffer(1, audio.length, rate);
+  buf.copyToChannel(audio, 0);
+  const s = c.createBufferSource();
+  s.buffer = buf; s.connect(c.destination);
+  const at = Math.max(c.currentTime + 0.02, playEnd.get(sinkId) || 0);
+  s.start(at);
+  playEnd.set(sinkId, at + buf.duration);
+  return (at - c.currentTime + buf.duration) * 1000;
+}
+async function fillDevices() {
+  if (!navigator.mediaDevices?.enumerateDevices) return;
+  let list = [];
+  try { list = await navigator.mediaDevices.enumerateDevices(); } catch { return; }
+  const outs = list.filter((d) => d.kind === "audiooutput" && d.deviceId !== "default" && d.deviceId !== "communications");
+  const ins = list.filter((d) => d.kind === "audioinput" && d.deviceId !== "default" && d.deviceId !== "communications");
+  const canSink = "setSinkId" in AudioContext.prototype;
+  $("#voiceSet").hidden = isMobile;
+  const sink = $("#voiceSink");
+  if (!canSink) {
+    sink.innerHTML = `<option value="">Этот браузер не умеет выбирать выход · needs Chrome/Edge 110+</option>`;
+  } else if (!outs.some((d) => d.label)) {
+    sink.innerHTML = `<option value="">Сначала включи микрофон · turn on the mic first to see devices</option>`;
+  } else {
+    // first time: pick the VB-Cable by itself
+    if (!cfg.sink) { const cable = outs.find((d) => /CABLE Input/i.test(d.label)) || outs.find((d) => VIRTUAL.test(d.label)); if (cable) { cfg.sink = cable.deviceId; saveCfg(); } }
+    sink.innerHTML = `<option value="">Колонки по умолчанию · Default speakers</option>` +
+      outs.map((d) => `<option value="${esc(d.deviceId)}">${esc(d.label || "Output")}${VIRTUAL.test(d.label) ? " ★" : ""}</option>`).join("");
+    sink.value = outs.some((d) => d.deviceId === cfg.sink) ? cfg.sink : "";
+    $("#voiceInfo").textContent ||= outs.some((d) => VIRTUAL.test(d.label)) ? "" : "VB-Cable не найден · VB-Cable not installed";
+  }
+  const mic = $("#micDevice");
+  mic.innerHTML = `<option value="">По умолчанию · Default</option>` + ins.map((d) => `<option value="${esc(d.deviceId)}">${esc(d.label || "Mic")}${VIRTUAL.test(d.label) ? " (virtual)" : ""}</option>`).join("");
+  mic.value = ins.some((d) => d.deviceId === cfg.micId) ? cfg.micId : "";
+}
+
+// ---------- live link with a friend (text only, end-to-end encrypted, over the free ntfy.sh relay) ----------
+// Both devices derive the same topic and AES key from the shared code; the relay only ever sees ciphertext.
+const RELAY = "https://ntfy.sh";
+const CODE_ABC = "abcdefghjkmnpqrstuvwxyz23456789";
+let link = null; // { code, topic, key, ws, ok, peer, sid, retry }
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const normCode = (s) => (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+const fmtCode = (c) => c.match(/.{1,4}/g).join("-");
+function newCode() {
+  const r = crypto.getRandomValues(new Uint8Array(12));
+  return [...r].map((x) => CODE_ABC[x % CODE_ABC.length]).join("");
+}
+async function linkKeys(code) {
+  const h = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("t800-topic:" + code)));
+  const topic = "t800_" + [...h.slice(0, 16)].map((x) => x.toString(16).padStart(2, "0")).join("");
+  const base = await crypto.subtle.importKey("raw", enc.encode(code), "PBKDF2", false, ["deriveKey"]);
+  const key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: enc.encode("tornada-t800-link"), iterations: 150000, hash: "SHA-256" },
+    base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  return { topic, key };
+}
+async function linkStart(code) {
+  code = normCode(code);
+  if (code.length < 10) { toast("Код слишком короткий · Code too short", true); return; }
+  linkStop(true);
+  if (!crypto.subtle) { toast("Нужен HTTPS · Needs HTTPS", true); return; }
+  const { topic, key } = await linkKeys(code);
+  link = { code, topic, key, ws: null, ok: false, peer: "", sid: uid(), retry: 0 };
+  cfg.linkCode = code; saveCfg();
+  linkConnect();
+  linkUI();
+}
+function linkConnect() {
+  const L = link; if (!L) return;
+  // since=2m: pick up a "hello" sent just before we connected (only hellos are kept by the relay)
+  const ws = new WebSocket(RELAY.replace(/^http/, "ws") + "/" + L.topic + "/ws?since=2m");
+  L.ws = ws;
+  ws.onopen = () => {
+    L.ok = true; L.retry = 0; linkUI(); logEv("link", { state: "open" });
+    // say hello until the friend answers (they may open the page a bit later)
+    let n = 0;
+    const hello = () => { if (link !== L || L.peerSeen || !L.ok || n++ > 12) return; linkSend({ kind: "hello" }); setTimeout(hello, 10000); };
+    hello();
+  };
+  ws.onmessage = async (ev) => {
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.event !== "message" || !m.message) return;
+    try {
+      const raw = unb64(m.message);
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12) }, L.key, raw.slice(12));
+      linkReceive(JSON.parse(dec.decode(plain)));
+    } catch { /* not ours, or a wrong code */ }
+  };
+  ws.onclose = () => {
+    if (link !== L) return;
+    L.ok = false; linkUI();
+    const wait = Math.min(30000, 1000 * 2 ** L.retry++);
+    setTimeout(() => { if (link === L) linkConnect(); }, wait);
+  };
+}
+function linkStop(silent) {
+  if (!link) return;
+  const L = link; link = null;
+  try { L.ws?.close(); } catch {}
+  if (!silent) { cfg.linkCode = ""; saveCfg(); logEv("link", { state: "off" }); }
+  linkUI();
+}
+async function linkSend(obj) {
+  const L = link; if (!L?.ok) return;
+  const body = JSON.stringify({ ...obj, sid: L.sid, name: cfg.name || "", t: Date.now() }).slice(0, 2500);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, L.key, enc.encode(body)));
+  const all = new Uint8Array(12 + ct.length); all.set(iv); all.set(ct, 12);
+  try {
+    const r = await fetch(`${RELAY}/${L.topic}`, { method: "POST", body: b64(all), headers: obj.kind === "hello" ? { Firebase: "no" } : { Cache: "no", Firebase: "no" } });
+    if (!r.ok) logEv("link-error", { status: r.status });
+  } catch (e) { logEv("link-error", { message: String(e?.message || e) }); }
+}
+function linkSendRow(r) {
+  if (!link?.ok || !r || !r.translation || r.channel === "link") return;
+  linkSend({ kind: "row", id: r.id, text: r.text, translation: r.translation, src: r.src, dst: r.dst, q: !!r.q });
+}
+function linkReceive(m) {
+  if (!link || m.sid === link.sid) return;
+  if (m.kind === "hello" && Date.now() - (m.t || 0) > 150000) return;
+  const name = (m.name || "").slice(0, 20);
+  if (name && name !== link.peer) { link.peer = name; linkUI(); }
+  if (m.kind === "hello") { if (!link.peerSeen) toast(`🔗 ${name || "Друг"} на связи · connected`); link.peerSeen = true; linkSend({ kind: "hi" }); linkUI(); return; }
+  if (m.kind === "hi") { if (!link.peerSeen) toast(`🔗 ${name || "Друг"} на связи · connected`); link.peerSeen = true; linkUI(); return; }
+  if (m.kind === "row") {
+    upsert({ id: "L" + String(m.id).slice(0, 40), t: Date.now(), channel: "link", from: name, src: m.src, dst: m.dst, text: String(m.text || "").slice(0, 1000), translation: String(m.translation || "").slice(0, 1000), q: !!m.q });
+    setNow(name || "ДРУГ", m.src === "en" ? m.translation : m.text);
+    logEv("link-in", { what: "row" });
+    if (cfg.speakIn && m.src === "en") speak(m.translation, cfg.lang);
+  } else if (m.kind === "say") {
+    // a friend without models typed something: translate it here and show it as theirs
+    const text = String(m.text || "").slice(0, 1000);
+    logEv("link-in", { what: "say" });
+    if (!booted) { upsert({ id: uid(), t: Date.now(), channel: "link", from: name, src: m.src, dst: m.src, text, translation: text }); return; }
+    const src = detectSrc(text), dst = src === "en" ? cfg.lang : "en";
+    const id = uid();
+    upsert({ id, t: Date.now(), channel: "link", from: name, src, dst, text, pending: true, q: isQuestion(text) });
+    worker.postMessage({ type: "text", id, text, src, dst, channel: "link", from: name });
+  }
+}
+function linkUI() {
+  const on = !!link;
+  $("#linkOff").hidden = on; $("#linkOn").hidden = !on;
+  $("#btnLink").classList.toggle("on", !!link?.ok);
+  if (on) {
+    $("#linkCode").textContent = fmtCode(link.code);
+    $("#linkStatus").textContent = link.ok
+      ? (link.peerSeen ? `На связи с ${link.peer || "другом"} · connected` : "Жду друга… Отправь ему ссылку или код · waiting for your friend")
+      : "Подключаюсь… · connecting";
+  }
+  renderOverlay();
+}
+const linkUrl = () => `${location.origin}${location.pathname}#link=${fmtCode(link.code)}`;
+
+$("#btnLink").addEventListener("click", () => {
+  $("#linkName").value = cfg.name || "";
+  linkUI();
+  const d = $("#linkDlg");
+  if (d.showModal) d.showModal(); else d.setAttribute("open", "");
+});
+$("#linkName").addEventListener("change", () => { cfg.name = $("#linkName").value.trim().slice(0, 20); saveCfg(); if (link?.ok) linkSend({ kind: "hi" }); });
+$("#btnLinkNew").addEventListener("click", async () => { await linkStart(newCode()); copy(linkUrl()); });
+$("#btnLinkJoin").addEventListener("click", () => linkStart($("#linkJoin").value));
+$("#linkJoin").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); linkStart($("#linkJoin").value); } });
+$("#btnLinkCopy").addEventListener("click", () => link && copy(linkUrl()));
+$("#btnLinkOff").addEventListener("click", () => linkStop(false));
+
+$("#btnOverlay").hidden = !("documentPictureInPicture" in window);
+$("#btnOverlay").addEventListener("click", openOverlay);
+$("#btnLogSave").addEventListener("click", saveLog);
+$("#btnLogClear").addEventListener("click", () => { tlog = []; store.set("log", tlog); $("#logCount").textContent = "0"; toast("Лог очищен · Log cleared"); });
+$("#btnVoiceTest").addEventListener("click", () => {
+  sinkCtx(cfg.sink).catch(() => {}); // inside the tap, so the output may start
+  sayOut("Rush B, no stop. I'll be back.", "test");
 });
 
 // first visit: show what the feed looks like, clearly marked as examples
@@ -576,9 +1039,21 @@ if ("speechSynthesis" in window) speechSynthesis.getVoices();
 applyCfg(); renderChips(); render();
 
 
+// a shared link (#link=xxxx-xxxx-xxxx) or the saved code reconnects by itself
+function linkFromHash() {
+  const m = location.hash.match(/link=([a-z0-9-]+)/i);
+  if (!m) return false;
+  history.replaceState(null, "", location.pathname + location.search);
+  linkStart(m[1]);
+  return true;
+}
+window.addEventListener("hashchange", linkFromHash);
+if (!linkFromHash() && cfg.linkCode) linkStart(cfg.linkCode);
+
 // test hook (used by the headless check; harmless otherwise)
 window.__t800 = window.__t800 || {};
 window.__t800.results = [];
 window.__t800.feedClip = (samples, channel = "mic") => worker.postMessage({ type: "wav", channel, samples });
 Object.defineProperty(window.__t800, "ready", { get: () => ready, configurable: true });
+Object.assign(window.__t800, { cfgWorker: (c) => worker.postMessage({ type: "config", cfg: c }), loadNoise: (c) => loadNoise(c), sayOut, logReport, linkStart, link: () => link, renderOverlay, tts: () => ttsW });
 if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("sw.js").catch(() => {});

@@ -2,6 +2,8 @@
 // Runs every model off the main thread: Silero VAD, Whisper speech-to-text,
 // Opus-MT translation and an optional small LLM for the match recap.
 
+import { ASR_HINT, plainSlang, fixTerms, fixHeard, glossaryFor } from "./callouts.js";
+
 const CDN = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/dist/transformers.min.js";
 
 let T; // transformers module
@@ -20,7 +22,8 @@ async function lib() {
 
 const SAMPLE_RATE = 16000;
 const VAD_CHUNK = 512; // Silero wants 512 samples at 16 kHz (32 ms)
-const SPEECH_THRESHOLD = 0.35;
+// Game audio is full of gunfire and footsteps; it has to sound more like a voice before we cut it out.
+const SPEECH_THRESHOLD = { mic: 0.35, game: 0.5 };
 const EXIT_THRESHOLD = 0.15;
 const MIN_SILENCE_SAMPLES = Math.round(0.55 * SAMPLE_RATE);
 const MIN_SPEECH_SAMPLES = Math.round(0.25 * SAMPLE_RATE);
@@ -44,7 +47,7 @@ const WHISPER_LANG = { ru: "russian", uk: "ukrainian", en: "english" };
 const HALLUCINATIONS = [
   /субтитр/i, /продолжение следует/i, /редактор субтитров/i, /dimatorzok/i, /спасибо за просмотр/i,
   /подписывайтесь/i, /дякую за перегляд/i, /субтитрувальниця/i, /thanks? (you )?for watching/i,
-  /please subscribe/i, /^\s*\[.*\]\s*$/, /^\s*\(.*\)\s*$/, /^[\s.,!?…-]*$/, /amara\.org/i,
+  /please subscribe/i, /^\s*(you|uh+|um+|hmm+|oh|ah|bye|okay|thank you)[.!?]*\s*$/i, /^\s*\[.*\]\s*$/, /^\s*\(.*\)\s*$/, /^[\s.,!?…-]*$/, /amara\.org/i,
 ];
 
 let device = "wasm";
@@ -52,6 +55,9 @@ let vadModel = null;
 let asr = null, asrKey = "";
 const mt = new Map(); // key -> pipeline
 let llm = null;
+let tr = null; // AI translator (Gemma 3 1B, WebGPU)
+const TR_MODEL = "onnx-community/gemma-3-1b-it-ONNX-GQA";
+let hintsOk = true; // switched off for good if prompted decoding ever fails
 
 const uid = () => (self.crypto?.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 const post = (type, data = {}) => self.postMessage({ type, ...data });
@@ -187,7 +193,7 @@ async function feed(chId, samples) {
   for (; i + VAD_CHUNK <= buf.length; i += VAD_CHUNK) {
     const chunk = buf.slice(i, i + VAD_CHUNK);
     const p = await vadProb(ch, chunk);
-    const speaking = p > SPEECH_THRESHOLD || (ch.active && p > EXIT_THRESHOLD);
+    const speaking = p > (SPEECH_THRESHOLD[chId] ?? 0.35) || (ch.active && p > EXIT_THRESHOLD);
     if (chId === "mic" || chId === "game") post("level", { channel: chId, p });
     if (speaking) {
       if (!ch.active) {
@@ -242,16 +248,99 @@ function finish(ch, forced) {
   enqueue(() => utterance(ch.id, id, audio, src));
 }
 
-async function transcribe(audio, lang) {
-  const out = await asr(audio, { language: WHISPER_LANG[lang], task: "transcribe", max_new_tokens: 96 });
-  let text = (out.text || "").trim();
-  if (HALLUCINATIONS.some((r) => r.test(text))) text = "";
-  return text.replace(/\s+/g, " ");
+// Whisper with a short "previous text" of CS2 words, so callouts like "banana" or "апсы" come out right.
+async function hinted(audio, lang) {
+  const { processor, model, tokenizer } = asr;
+  const id = (t) => tokenizer.model.tokens_to_ids.get(t);
+  const prompt = tokenizer.encode(" " + ASR_HINT[lang], { add_special_tokens: false });
+  const start = [id("<|startofprev|>"), ...prompt, id("<|startoftranscript|>"), id(`<|${lang}|>`), id("<|transcribe|>"), id("<|notimestamps|>")];
+  if (start.some((x) => x == null)) throw new Error("whisper tokens missing");
+  const inputs = await processor(audio);
+  const out = await model.generate({ ...inputs, decoder_input_ids: start, max_new_tokens: 96 });
+  const ids = out.tolist()[0].slice(start.length).map(Number);
+  return tokenizer.decode(ids, { skip_special_tokens: true });
 }
 
+// Whisper sometimes just repeats the hint on noise.
+function echoesHint(text, lang) {
+  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  if (words.length < 4) return false;
+  const hint = new Set(ASR_HINT[lang].toLowerCase().match(/[\p{L}\p{N}]+/gu));
+  return words.filter((w) => hint.has(w)).length / words.length > 0.6;
+}
+
+async function transcribe(audio, lang) {
+  let text = null;
+  if (cfg.hints !== false && hintsOk) {
+    try {
+      text = await hinted(audio, lang);
+      if (echoesHint(text, lang)) text = "";
+    } catch (e) {
+      hintsOk = false;
+      post("log", { kind: "hints-off", message: String(e?.message || e) });
+    }
+  }
+  if (text == null) {
+    const out = await asr(audio, { language: WHISPER_LANG[lang], task: "transcribe", max_new_tokens: 96 });
+    text = out.text || "";
+  }
+  text = text.trim();
+  if (HALLUCINATIONS.some((r) => r.test(text))) text = "";
+  return fixHeard(text.replace(/\s+/g, " "), lang);
+}
+
+// Loaded beside the queue (not in it) so speech keeps flowing through the basic translator meanwhile.
+let trLoading = null;
+function startAI() {
+  if (tr || trLoading || device !== "webgpu") return;
+  const t0 = performance.now();
+  trLoading = loadTranslatorAI()
+    .then(() => post("aiready", { ms: Math.round(performance.now() - t0) }))
+    .catch((e) => post("aifail", { message: String(e?.message || e) }))
+    .finally(() => { trLoading = null; });
+}
+async function loadTranslatorAI() {
+  if (tr) return tr;
+  const { pipeline } = await lib();
+  tr = await pipeline("text-generation", TR_MODEL, {
+    device: "webgpu", dtype: "q4f16", progress_callback: progress("AI translator"),
+  });
+  return tr;
+}
+
+const LANG_NAME = { ru: "Russian", uk: "Ukrainian", en: "English" };
+async function translateAI(text, src, dst) {
+  const gen = await loadTranslatorAI();
+  const messages = [{
+    role: "user",
+    content: `You translate Counter-Strike 2 team voice chat from ${LANG_NAME[src]} to ${LANG_NAME[dst]}. ` +
+      `Write it the way a gamer would say it: short and natural. Keep map callouts and game words as the team says them. ` +
+      `Team words (English = ${LANG_NAME[src === "en" ? dst : src]}): ${glossaryFor(src === "en" ? dst : src)}.\n` +
+      `Reply with the translation only, no quotes, no notes.\n\n${text}`,
+  }];
+  const out = await gen(messages, { max_new_tokens: 120, do_sample: false });
+  let s = out[0].generated_text.at(-1).content.trim();
+  s = s.split("\n").find((l) => l.trim())?.trim() || "";
+  s = s.replace(/^["«“']+|["»”']+$/g, "").replace(/^(translation|перевод|переклад)\s*:\s*/i, "");
+  if (!s) throw new Error("empty AI translation");
+  return s;
+}
+
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))]);
+
 async function translate(text, src, dst) {
+  if (cfg.mt === "ai" && tr) {
+    try { return { text: await withTimeout(translateAI(text, src, dst), 8000), by: "ai" }; }
+    catch (e) { post("log", { kind: "ai-fallback", message: String(e?.message || e) }); }
+  }
+  return { text: await translateMT(text, src, dst), by: "mt" };
+}
+
+async function translateMT(text, src, dst) {
   const pair = `${src}-${dst}`;
   const p = await loadMT(pair);
+  const source = text;
+  if (cfg.slang !== false) text = plainSlang(text, src);
   // Translate sentence by sentence; Marian degrades on long run-ons.
   const parts = text.match(/[^.!?…]+[.!?…]*\s*/g) || [text];
   const outs = [];
@@ -261,7 +350,8 @@ async function translate(text, src, dst) {
     const r = await p(s, { max_new_tokens: 160 });
     outs.push(r[0].translation_text.trim());
   }
-  return outs.join(" ");
+  const out = outs.join(" ");
+  return cfg.slang !== false ? fixTerms(source, out, dst) : out;
 }
 
 async function utterance(chId, id, audio, src) {
@@ -271,9 +361,9 @@ async function utterance(chId, id, audio, src) {
   const dst = src === "en" ? cfg.lang : "en";
   post("transcript", { channel: chId, id, text, src });
   const t1 = performance.now();
-  const translation = await translate(text, src, dst);
+  const { text: translation, by } = await translate(text, src, dst);
   post("result", {
-    channel: chId, id, text, translation, src, dst,
+    channel: chId, id, text, translation, src, dst, by,
     ms: { asr: Math.round(t1 - t0), mt: Math.round(performance.now() - t1), audio: Math.round(audio.length / 16) },
   });
 }
@@ -293,7 +383,7 @@ async function recap(rows, lang) {
   ];
   const out = await llm(messages, { max_new_tokens: 160, do_sample: false });
   let en = out[0].generated_text.at(-1).content.trim();
-  let native = lang === "en" ? en : await translate(en.replace(/^[-*•]\s*/gm, "").split("\n").filter(Boolean).join(". "), "en", lang);
+  let native = lang === "en" ? en : await translateMT(en.replace(/^[-*•]\s*/gm, "").split("\n").filter(Boolean).join(". "), "en", lang);
   return { en, native };
 }
 
@@ -305,19 +395,22 @@ self.onmessage = async ({ data }) => {
       await lib();
       device = data.forceWasm ? "wasm" : await detectDevice();
       post("device", { device });
+      const timed = async (what, fn) => { const t0 = performance.now(); await fn(); post("log", { kind: "load", what, ms: Math.round(performance.now() - t0) }); };
       post("status", { text: "VAD" });
-      await loadVAD();
+      await timed("vad", loadVAD);
       post("status", { text: "ASR" });
-      await loadASR(cfg.size);
+      await timed("whisper-" + cfg.size, () => loadASR(cfg.size));
       post("status", { text: "MT" });
       // Load what the active channels need: native→en first, en→native on demand.
-      await loadMT(`${cfg.lang}-en`);
+      await timed(`mt-${cfg.lang}-en`, () => loadMT(`${cfg.lang}-en`));
       post("ready", { device });
+      if (cfg.mt === "ai") startAI();
       enqueue(() => loadMT(`en-${cfg.lang}`).then(() => post("mtready", { pair: `en-${cfg.lang}` })));
     } else if (type === "config") {
       const prev = cfg;
       cfg = { ...cfg, ...data.cfg, channels: { ...cfg.channels, ...(data.cfg.channels || {}) } };
       if (prev.size !== cfg.size && asr) enqueue(async () => { post("status", { text: "ASR" }); await loadASR(cfg.size); post("ready", { device }); });
+      if (cfg.mt === "ai" && asr) startAI();
       if (prev.lang !== cfg.lang && asr) enqueue(async () => { await loadMT(`${cfg.lang}-en`); await loadMT(`en-${cfg.lang}`); post("ready", { device }); });
     } else if (type === "audio") {
       if (!asr || !vadModel) return;
@@ -330,8 +423,9 @@ self.onmessage = async ({ data }) => {
       channels[data.channel]?.reset();
     } else if (type === "text") {
       enqueue(async () => {
-        const translation = await translate(data.text, data.src, data.dst);
-        post("textresult", { id: data.id, text: data.text, translation, src: data.src, dst: data.dst });
+        const t0 = performance.now();
+        const { text: translation, by } = await translate(data.text, data.src, data.dst);
+        post("textresult", { id: data.id, channel: data.channel, from: data.from, text: data.text, translation, src: data.src, dst: data.dst, by, ms: { mt: Math.round(performance.now() - t0) } });
       });
     } else if (type === "recap") {
       enqueue(async () => {

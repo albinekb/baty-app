@@ -1,13 +1,13 @@
 // App-shell cache so the page opens with no signal. Models are cached by transformers.js itself
 // (in its own "transformers-cache"), which this worker never touches.
 // Bump VERSION when SHELL changes. Code edits don't need a bump: the shell is network-first.
-const VERSION = "2";
+const VERSION = "3";
 const SHELL_CACHE = "t800-shell-v" + VERSION;
 // The pinned transformers.js build (+ its onnxruntime .mjs/.wasm) from the CDN: immutable, so cache-first.
 const LIB = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1/";
 const LIB_CACHE = "t800-lib-3.8.1";
 const KEEP = [SHELL_CACHE, LIB_CACHE];
-const SHELL = ["./", "index.html", "style.css", "app.js", "worker.js", "capture-worklet.js", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-512.png"];
+const SHELL = ["./", "index.html", "style.css", "app.js", "worker.js", "capture-worklet.js", "callouts.js", "tts-worker.js", "manifest.webmanifest", "icon.svg", "icon-180.png", "icon-512.png"];
 const NET_TIMEOUT = 4000;
 
 self.addEventListener("install", (e) => {
